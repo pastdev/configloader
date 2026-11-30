@@ -31,6 +31,10 @@ type LoadContext struct {
 	// Dirs is the config directories of the current Sources list, in load
 	// order, after ~/ expansion (for "first" and "last").
 	Dirs []string
+	// ImportChain is the absolute paths of the files being loaded through
+	// import or importItems, outermost first, ending with File. It is empty
+	// outside of an import, and is used to detect import cycles.
+	ImportChain []string
 }
 
 // AddFuncs adds relativeFile and relativeDir to funcs. Each is added as a

@@ -86,6 +86,14 @@ func currentUsernameRaw(fallbacks ...string) (string, error) {
 // entry of type func(LoadContext) any is treated as a factory for a
 // LoadContext bound func: on each Execute it is called with the supplied lc
 // and its result is used as the template func of that name.
+//
+// Template also provides import and importItems, unless the func map
+// replaces them. When a value is a whole {{ import PATH }}, it becomes the
+// parsed contents of PATH, which is relative to the directory of lc.File and
+// is itself templated with a LoadContext for that file. A whole
+// {{ importItems PATH }} must be a list item, and PATH must hold a list whose
+// items replace it in the parent list. Inside a larger string, an import is
+// rendered as JSON text and the value is a string.
 type Template struct {
 	funcMap map[string]any
 }
@@ -104,7 +112,8 @@ func (t *Template) Execute(lc LoadContext, name string, value any) (any, error) 
 		return value, nil
 	}
 
-	tmpl, err := template.New(name).Funcs(t.funcs(lc)).Parse(str)
+	imp := &importer{tmpl: t, lc: lc}
+	tmpl, err := template.New(name).Funcs(t.funcs(lc, imp)).Parse(str)
 	if err != nil {
 		return nil, fmt.Errorf("new template: %w", err)
 	}
@@ -113,6 +122,10 @@ func (t *Template) Execute(lc LoadContext, name string, value any) (any, error) 
 	err = tmpl.Execute(&newValue, nil)
 	if err != nil {
 		return nil, fmt.Errorf("execute template: %w", err)
+	}
+
+	if len(imp.values) > 0 {
+		return imp.resolve(newValue.String())
 	}
 
 	raw := newValue.Bytes()
@@ -125,10 +138,11 @@ func (t *Template) Execute(lc LoadContext, name string, value any) (any, error) 
 	return parsed, nil
 }
 
-// funcs returns the func map with each func(LoadContext) any factory bound to
-// lc.
-func (t *Template) funcs(lc LoadContext) template.FuncMap {
-	funcs := make(template.FuncMap, len(t.funcMap))
+// funcs returns the import funcs of imp and the func map with each
+// func(LoadContext) any factory bound to lc.
+func (t *Template) funcs(lc LoadContext, imp *importer) template.FuncMap {
+	funcs := make(template.FuncMap, len(t.funcMap)+2)
+	imp.addFuncs(funcs)
 	for k, v := range t.funcMap {
 		switch typed := v.(type) {
 		case func(LoadContext) any:
@@ -147,13 +161,31 @@ func NewTemplate(funcMap template.FuncMap) *Template {
 }
 
 // Walk will recursively iterate over all the nodes of data calling callback
-// for each node.
+// for each node. Maps and slices are updated in place, so items spliced into
+// a slice by importItems are lost when data itself is that slice.
 func Walk(lc LoadContext, callback Executor, data any) error {
-	_, err := walk(lc, callback, data, []string{})
+	_, err := walkRoot(lc, callback, data)
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+// walkRoot is walk for the root of a document, which can not be replaced by
+// importItems as it is not a list item.
+func walkRoot(lc LoadContext, callback Executor, data any) (any, error) {
+	value, err := walk(lc, callback, data, []string{})
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := value.(importedItems); ok {
+		return nil, errNotListItem([]string{})
+	}
+	return value, nil
+}
+
+func errNotListItem(keyStack []string) error {
+	return fmt.Errorf("/%s: importItems must be a list item", strings.Join(keyStack, "/"))
 }
 
 func walk(lc LoadContext, callback Executor, node any, keyStack []string) (any, error) {
@@ -166,6 +198,9 @@ func walk(lc LoadContext, callback Executor, node any, keyStack []string) (any, 
 			if err != nil {
 				return nil, fmt.Errorf("walk array: %w", err)
 			}
+			if _, ok := newValue.(importedItems); ok {
+				return nil, errNotListItem(keyStack)
+			}
 			typed[k] = newValue
 		}
 		return typed, nil
@@ -177,17 +212,36 @@ func walk(lc LoadContext, callback Executor, node any, keyStack []string) (any, 
 			if err != nil {
 				return nil, fmt.Errorf("walk array: %w", err)
 			}
+			if _, ok := newValue.(importedItems); ok {
+				return nil, errNotListItem(keyStack)
+			}
 			typed[k] = newValue
 		}
 		return typed, nil
 	case []any:
+		// spliced stays nil until importItems requires a new slice
+		var spliced []any
 		for i, j := range typed {
 			keyStack := append(keyStack, strconv.Itoa(i))
 			newValue, err := walk(lc, callback, j, keyStack)
 			if err != nil {
 				return nil, fmt.Errorf("walk array: %w", err)
 			}
-			typed[i] = newValue
+			items, isItems := newValue.(importedItems)
+			switch {
+			case isItems && spliced == nil:
+				spliced = append(make([]any, 0, len(typed)+len(items)), typed[:i]...)
+				spliced = append(spliced, items...)
+			case isItems:
+				spliced = append(spliced, items...)
+			case spliced != nil:
+				spliced = append(spliced, newValue)
+			default:
+				typed[i] = newValue
+			}
+		}
+		if spliced != nil {
+			return spliced, nil
 		}
 		return typed, nil
 	default:
@@ -225,7 +279,7 @@ func YamlValueTemplateUnmarshal(executor Executor) UnmarshalFunc {
 			// replace the root of the value in case it was a scalar. all other
 			// cases just replace within the map/slice so no need to replace
 			// root
-			value, err := walk(lc, exec, *typed, []string{})
+			value, err := walkRoot(lc, exec, *typed)
 			if err != nil {
 				return fmt.Errorf("yamlunmarshal walk valueMap: %w", err)
 			}
@@ -247,10 +301,16 @@ func YamlValueTemplateUnmarshal(executor Executor) UnmarshalFunc {
 			return nil
 
 		case *[]any:
-			err := Walk(lc, exec, *typed)
+			// replaces the root because importItems may splice into it
+			value, err := walkRoot(lc, exec, *typed)
 			if err != nil {
 				return fmt.Errorf("yamlunmarshal walk valueMap: %w", err)
 			}
+			list, ok := value.([]any)
+			if !ok {
+				return fmt.Errorf("yamlunmarshal walk valueMap: root list became %T", value)
+			}
+			*typed = list
 			return nil
 
 		default:
