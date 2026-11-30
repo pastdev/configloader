@@ -226,6 +226,30 @@ The same directories are available outside of templates from `Sources.Dirs()`, o
 These functions read the `config.LoadContext` of the load in progress, so they are intended to be used through `Sources.Load` (or `FileSource`/`DirSource` `Load`) with `YamlValueTemplateUnmarshal`.
 The `LoadContext` is passed explicitly through each load, so concurrent loads are independent.
 
+#### Imports
+
+`config.Template` itself provides `import` and `importItems`, so they are available with any func map (an entry of the same name in the func map replaces them).
+They split a large config across files by inserting a parsed file as a value, like Jsonnet's `import`, rather than pasting text.
+Because [merging](#merge-behavior) replaces lists, `importItems` is also how a list is split across files.
+
+```yaml
+http:
+  - '{{ import "services/gitlab.yml" }}'          # the file's value becomes this item
+rules:
+  - '{{ importItems "rules/repo-a.yml" }}'        # the file's list items join this list in place
+  - action: deny
+```
+
+* `import PATH` yields the parsed file as one value, wherever the template is
+* `importItems PATH` must be a list item, and the file must hold a list; its items are spliced into the parent list in order
+* paths resolve relative to the file containing the template, with the same rules as [`relativeFile`](#meta) in `this` mode (no absolute paths or `..`)
+* an imported file is parsed as YAML (so JSON works too) and templated with a `LoadContext` for that file, so `relativeFile`, `relativeDir`, and nested imports resolve relative to it
+* an import cycle fails with the chain named, such as `import cycle: config.yml -> a.yml -> b.yml -> a.yml`
+* the template must be the whole value; inside a larger string, `import` renders the file as JSON text and the value is a string, and `importItems` fails
+
+Imports need a current file, so they fail in a `RawSource`.
+When calling `config.Walk` directly on a list, items spliced into that root list are lost, since `Walk` updates in place; `YamlValueTemplateUnmarshal` handles this.
+
 #### urlfile
 
 `urlfile.New(dir).AddFuncs` adds `urlFile`, which downloads a file once and returns the **path** of a cached copy:
